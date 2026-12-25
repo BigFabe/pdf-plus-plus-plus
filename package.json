@@ -1,6 +1,6 @@
 {
     "name": "obsidian-pdf-plus",
-    "version": "0.40.31",
+    "version": "0.40.32",
     "description": "Annotate PDFs with linked notes, highlights, and portable Markdown annotations.",
     "packageManager": "pnpm@10.34.9",
     "scripts": {

@@ -1,7 +1,7 @@
 {
     "id": "pdf-plus-plus",
     "name": "pdf+++",
-    "version": "0.40.31",
+    "version": "0.40.32",
     "minAppVersion": "1.13.0",
     "description": "Annotate PDFs with linked notes, highlights, and portable Markdown annotations.",
     "author": "Ryota Ushio",

@@ -25,10 +25,24 @@ export class PDFPlusToolbar extends PDFPlusComponent {
         this.replaceDisplayOptionsDropdown();
         this.addZoomLevelInputEl();
         this.makeDropdownInToolbarHoverable();
+        this.fitToolbar();
     }
 
-    onunload() {
-
+    fitToolbar() {
+        const { toolbarEl, toolbarLeftEl, toolbarRightEl } = this.toolbar;
+        const observer = new ResizeObserver(([entry]) => {
+            toolbarLeftEl.style.removeProperty('zoom');
+            const available = entry.contentRect.width - toolbarRightEl.offsetWidth;
+            const width = toolbarLeftEl.scrollWidth;
+            if (available > 0 && width > available) {
+                toolbarLeftEl.style.setProperty('zoom', String(available / width));
+            }
+        });
+        observer.observe(toolbarEl);
+        this.register(() => {
+            observer.disconnect();
+            toolbarLeftEl.style.removeProperty('zoom');
+        });
     }
 
     addColorPalette() {
