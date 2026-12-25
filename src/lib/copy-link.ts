@@ -511,7 +511,7 @@ export class copyLinkLib extends PDFPlusLibSubmodule {
         return true;
     }
 
-    copyEmbedLinkToRect(checking: boolean, child: PDFViewerChild, pageNumber: number, rect: Rect, colorName?: string, autoPaste?: boolean, sourcePath?: string): boolean {
+    copyEmbedLinkToRect(checking: boolean, child: PDFViewerChild, parts: { pageNumber: number, rect: Rect }[], colorName?: string, autoPaste?: boolean, sourcePath?: string): boolean {
         autoPaste ||= this.settings.autoPaste;
 
         if (!child.file) return false;
@@ -519,66 +519,58 @@ export class copyLinkLib extends PDFPlusLibSubmodule {
 
         const palette = this.lib.getColorPaletteFromChild(child);
 
-        if (rect.some((coord) => isNaN(coord))) {
+        if (!parts.length || parts.some(({ rect }) => rect.some(Number.isNaN))) {
             palette?.setStatus('Invalid selection', this.statusDurationMs);
             return false;
         }
 
         if (!checking) {
-            const display = this.getDisplayText(child, undefined, file, pageNumber, '');
-            let subpath = `#page=${pageNumber}&rect=${rect.map((num) => Math.round(num)).join(',')}`;
-            if (colorName) subpath += `&color=${colorName}`;
-            const embedLink = this.lib.generateMarkdownLink(file, sourcePath ?? '', subpath, display);
-
             (async () => {
-                let text = embedLink;
-                let page = child.getPage(pageNumber).pdfPage;
+                const embeds: string[] = [];
+                const attachments: (() => Promise<TFile>)[] = [];
                 const extension = this.settings.rectImageExtension;
-
-                if (!this.settings.rectEmbedStaticImage) {
-                    await navigator.clipboard.writeText(text);
-
-                    this.onCopyFinish(text);
-                } else if (this.settings.rectImageFormat === 'file') {
-                    const imagePath = await this.app.fileManager.getAvailablePathForAttachment(file.basename + '.' + extension, '');
-                    const useWikilinks = !this.app.vault.getConfig('useMarkdownLinks');
-                    const imageEmbedLink = useWikilinks ? `![[${imagePath}]]` : `![](${encodeLinktext(imagePath)})`;
-                    text = imageEmbedLink + '\n\n' + embedLink.slice(1);
-
-                    await navigator.clipboard.writeText(text);
-
-                    const createImageFile = async () => {
-                        // I don't know why, but if the PDF viewer is in a popup window (i.e. !== window),
-                        // font rendering fails and characters are rendered as boxes.
-                        // Therefore, we need to load the PDF document again.
-                        // https://github.com/RyotaUshio/obsidian-pdf-plus/issues/323
-                        //
-                        // Also, we also have to reload the PDF document when the PDF page is already destroyed
-                        // (which happens if the PDF viewer is already closed)
-                        // https://github.com/RyotaUshio/obsidian-pdf-plus/issues/326
-                        if (child.containerEl.win !== window || page.destroyed) {
-                            const doc = await this.lib.loadPDFDocument(file);
-                            page = await doc.getPage(pageNumber);
-                        }
-                        const buffer = await this.lib.pdfPageToImageArrayBuffer(page, { type: `image/${extension}`, cropRect: rect, renderParams: this.lib.getOptionalRenderParameters() });
-                        return await this.app.vault.createBinary(imagePath, buffer);
-                    };
-                    if (autoPaste) {
-                        await createImageFile();
-                        this.onCopyFinish(text);
-                    } else {
-                        this.onCopyFinish(text, createImageFile);
+                for (const { pageNumber, rect } of parts) {
+                    const display = this.getDisplayText(child, undefined, file, pageNumber, '');
+                    let subpath = `#page=${pageNumber}&rect=${rect.map((num) => Math.round(num)).join(',')}`;
+                    if (colorName) subpath += `&color=${colorName}`;
+                    const embedLink = this.lib.generateMarkdownLink(file, sourcePath ?? '', subpath, display);
+                    if (!this.settings.rectEmbedStaticImage) {
+                        embeds.push(embedLink);
+                        continue;
                     }
-                } else {
-                    const dataUrl = await this.lib.pdfPageToImageDataUrl(page, { type: `image/${extension}`, cropRect: rect });
-                    const imageEmbedLink = `![](${dataUrl})`;
-                    text = imageEmbedLink + '\n\n' + embedLink.slice(1);
 
-                    await navigator.clipboard.writeText(text);
-
-                    this.onCopyFinish(text);
+                    const page = child.getPage(pageNumber).pdfPage;
+                    const getPage = async () => {
+                        // Reload closed pages and popup documents to avoid missing fonts.
+                        if (page && !page.destroyed && child.containerEl.win === window) return page;
+                        const doc = await this.lib.loadPDFDocument(file);
+                        return doc.getPage(pageNumber);
+                    };
+                    if (this.settings.rectImageFormat === 'file') {
+                        const name = parts.length > 1 ? `${file.basename}-p${pageNumber}` : file.basename;
+                        const imagePath = await this.app.fileManager.getAvailablePathForAttachment(name + '.' + extension, '');
+                        const useWikilinks = !this.app.vault.getConfig('useMarkdownLinks');
+                        const imageEmbedLink = useWikilinks ? `![[${imagePath}]]` : `![](${encodeLinktext(imagePath)})`;
+                        embeds.push(imageEmbedLink + '\n\n' + embedLink.slice(1));
+                        attachments.push(async () => {
+                            const buffer = await this.lib.pdfPageToImageArrayBuffer(await getPage(), { type: `image/${extension}`, cropRect: rect, renderParams: this.lib.getOptionalRenderParameters() });
+                            return this.app.vault.createBinary(imagePath, buffer);
+                        });
+                    } else {
+                        const dataUrl = await this.lib.pdfPageToImageDataUrl(await getPage(), { type: `image/${extension}`, cropRect: rect });
+                        embeds.push(`![](${dataUrl})\n\n` + embedLink.slice(1));
+                    }
                 }
 
+                const text = embeds.join('\n\n');
+                await navigator.clipboard.writeText(text);
+                const createImages = async () => {
+                    for (const create of attachments) await create();
+                };
+                if (autoPaste) await createImages();
+                this.onCopyFinish(text, !autoPaste && attachments.length ? createImages : undefined);
+
+                const { pageNumber, rect } = parts[0];
                 this.plugin.lastCopiedDestInfo = { file, destArray: [pageNumber - 1, 'FitR', ...rect] };
 
                 palette?.setStatus('Link copied', this.statusDurationMs);

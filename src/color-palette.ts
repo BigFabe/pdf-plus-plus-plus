@@ -1,7 +1,7 @@
 import { Component, Menu, Notice, Platform, requestUrl, setIcon, setTooltip } from 'obsidian';
 
 import PDFPlus from 'main';
-import { KeysOfType, getEventCoords, isHexString, showMenuUnderParentEl, isTargetHTMLElement } from 'utils';
+import { KeysOfType, isHexString, showMenuUnderParentEl, isTargetHTMLElement } from 'utils';
 import { PDFViewerChild, Rect } from 'typings';
 import { PDFPlusComponent } from 'lib/component';
 
@@ -497,7 +497,6 @@ export class ColorPalette extends PDFPlusComponent {
         viewerEl.addClass('pdf-plus-selecting');
         viewerEl.doc.getSelection()?.removeAllRanges();
 
-        const selectBox = { left: 0, top: 0, width: 0, height: 0 };
         let drag: Component | null = null;
         const onPointerDown = (evt: PointerEvent) => {
             if (evt.button !== 0 || drag) return;
@@ -507,51 +506,54 @@ export class ColorPalette extends PDFPlusComponent {
             const pageEl = evt.target.closest<HTMLElement>('div.page[data-page-number]');
             if (!pageEl) return;
 
-            const pageNumber = pageEl.dataset.pageNumber;
-            if (!pageNumber) return;
-
-            const pageView = child.getPage(+pageNumber);
-
-            // Compute the top-left corner of the selection box
-            const { x, y } = getEventCoords(evt);
-            selectBox.left = x;
-            selectBox.top = y;
-            selectBox.width = 0;
-            selectBox.height = 0;
-
-            // Display the selection box
-            const boxEl = pageEl.createDiv('pdf-plus-select-box');
+            const start = pageEl.getBoundingClientRect();
+            const boxes = new Map<HTMLElement, HTMLElement>();
             const selection = session.addChild(new Component());
             drag = selection;
             selection.register(() => {
-                boxEl.remove();
+                boxes.forEach(box => box.remove());
                 drag = null;
             });
-            const pageRect = pageEl.getBoundingClientRect(); // includes border width & padding
-            const style = getComputedStyle(pageEl);
-            const borderTop = parseFloat(style.borderTopWidth);
-            const borderLeft = parseFloat(style.borderLeftWidth);
-            const paddingTop = parseFloat(style.paddingTop);
-            const paddingLeft = parseFloat(style.paddingLeft);
 
-            boxEl.setCssStyles({
-                left: (selectBox.left - (pageRect.left + borderLeft + paddingLeft)) + 'px',
-                top: (selectBox.top - (pageRect.top + borderTop + paddingTop)) + 'px',
-            });
+            const updateSelection = (pointer: PointerEvent) => {
+                // Keep the starting point anchored to the page while scrolling.
+                const current = pageEl.getBoundingClientRect();
+                const x = evt.clientX + current.left - start.left;
+                const y = evt.clientY + current.top - start.top;
+                const parts: { pageNumber: number, rect: Rect }[] = [];
+                for (const page of viewerEl.querySelectorAll<HTMLElement>('div.page[data-page-number]')) {
+                    const bounds = page.getBoundingClientRect();
+                    const originX = bounds.left + page.clientLeft;
+                    const originY = bounds.top + page.clientTop;
+                    const left = Math.max(0, Math.min(x, pointer.clientX) - originX);
+                    const top = Math.max(0, Math.min(y, pointer.clientY) - originY);
+                    const right = Math.min(page.clientWidth, Math.max(x, pointer.clientX) - originX);
+                    const bottom = Math.min(page.clientHeight, Math.max(y, pointer.clientY) - originY);
+                    if (right <= left || bottom <= top) {
+                        boxes.get(page)?.remove();
+                        boxes.delete(page);
+                        continue;
+                    }
+
+                    const box = boxes.get(page) ?? page.createDiv('pdf-plus-select-box');
+                    boxes.set(page, box);
+                    box.setCssStyles({
+                        left: left + 'px', top: top + 'px',
+                        width: (right - left) + 'px', height: (bottom - top) + 'px',
+                    });
+                    const view = child.getPage(Number(page.dataset.pageNumber));
+                    const rect = window.pdfjsLib.Util.normalizeRect([
+                        ...view.getPagePoint(left, bottom),
+                        ...view.getPagePoint(right, top)
+                    ]) as Rect;
+                    parts.push({ pageNumber: view.id, rect });
+                }
+                return parts;
+            };
 
             const onPointerMove = (moveEvt: PointerEvent) => {
                 if (moveEvt.pointerId !== evt.pointerId) return;
-                // Update the bottom-right corner of the selection box
-                const { x, y } = getEventCoords(moveEvt);
-                const newPageRect = pageEl.getBoundingClientRect();
-                // `- (newPageRect.(left|top) - pageRect.(left|top))` is to account for the page's scroll position changing during the drag
-                selectBox.width = x - selectBox.left - (newPageRect.left - pageRect.left);
-                selectBox.height = y - selectBox.top - (newPageRect.top - pageRect.top);
-
-                boxEl.setCssStyles({
-                    width: selectBox.width + 'px',
-                    height: selectBox.height + 'px',
-                });
+                updateSelection(moveEvt);
 
                 // Prevent scrolling on mobile: probably this is redundant, but I follow the "if it ain't broke, don't fix it" principle
                 moveEvt.preventDefault();
@@ -566,29 +568,13 @@ export class ColorPalette extends PDFPlusComponent {
 
             const onPointerUp = (upEvt: PointerEvent) => {
                 if (upEvt.pointerId !== evt.pointerId) return;
+                const parts = updateSelection(upEvt);
                 session.removeChild(selection);
+                if (!parts.length) return;
 
-                // Discard empty selections
-                if (selectBox.height <= 0 || selectBox.width <= 0) return;
-
-                // Get the screen coordinates of the selection box relative to the page
-                const left = selectBox.left - (pageRect.left + borderLeft + paddingLeft);
-                const top = selectBox.top - (pageRect.top + borderTop + paddingTop);
-                const right = left + selectBox.width;
-                const bottom = top + selectBox.height;
-
-                // Convert screen coordinates to PDF coordinates
-                const rect = window.pdfjsLib.Util.normalizeRect([
-                    ...pageView.getPagePoint(left, bottom),
-                    ...pageView.getPagePoint(right, top)
-                ]) as Rect;
-
-                // Finish the one-shot session before copying, even if copying fails.
                 stop();
-
-                // Copy an embed link to the selection
                 this.lib.copyLink.copyEmbedLinkToRect(
-                    false, child, pageView.id, rect,
+                    false, child, parts,
                     this.plugin.settings.includeColorWhenCopyingRectLink
                         ? this.selectedColorName ?? undefined
                         : undefined,
